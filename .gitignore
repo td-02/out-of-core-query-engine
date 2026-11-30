@@ -1,0 +1,9 @@
+bin/
+build/
+data/
+results/raw/
+results/ab/
+results/powermetrics-*.txt
+*.dSYM/
+__pycache__/
+.DS_Store
