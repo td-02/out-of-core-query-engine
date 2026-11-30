@@ -135,3 +135,7 @@ For Phase 2, consider an external Thunderbolt NVMe drive for spill files.
 - [ ] Hash aggregation (Q1), then hash join (Q3), then multi-join (Q9, Q18)
 - [ ] Morsel-driven work distribution, compared under `interactive` vs mixed QoS
 - [ ] Benchmark each query against DuckDB with `run_ab.py`
+
+## License
+
+MIT. See [LICENSE](LICENSE).
