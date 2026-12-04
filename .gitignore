@@ -7,3 +7,4 @@ results/powermetrics-*.txt
 *.dSYM/
 __pycache__/
 .DS_Store
+.venv/

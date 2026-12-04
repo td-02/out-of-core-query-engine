@@ -11,8 +11,8 @@ than RAM, by spilling to the SSD. It is built to answer one research question:
 
 | Phase | Weeks | Build | Done when |
 |---|---|---|---|
-| **0. Measure the machine** | 1–2 | Benchmarks for cores, memory, SSD, commit cost and throttling; an A/B runner that copes with heat | `results/machine-profile.md` exists and runs repeat within a few percent |
-| 1. In-memory engine | 3–8 | Columnar storage, vectorized scan/filter, hash join, hash aggregation, morsel-driven parallelism; hand-written plans for 5 TPC-H queries | Within ~1.5–2× of DuckDB at scale factor 10 |
+| 0. Measure the machine (done) | 1–2 | Benchmarks for cores, memory, SSD, commit cost and throttling; an A/B runner that copes with heat | `results/machine-profile.md` exists and runs repeat within a few percent |
+| **1. In-memory engine** (Q1 done) | 3–8 | Columnar storage, vectorized scan/filter, hash join, hash aggregation, morsel-driven parallelism; hand-written plans for 5 TPC-H queries | Within ~1.5–2× of DuckDB at scale factor 10 |
 | 2. Spilling | 9–16 | Hash operators that partition and spill under a memory budget, external sort, own async I/O layer | No performance cliff as the budget drops from 24 GB to 4 GB at SF 100+ |
 | 3. Research | 17–24 | Reproduce Spilly's compression controller, then a heat- and core-aware version | Runtime and joules-per-query curves against DuckDB and Polars, plus a write-up |
 
@@ -21,12 +21,20 @@ than RAM, by spilling to the SSD. It is built to answer one research question:
 ```
 src/common/pm.h          timing, CPU/energy counters, QoS, args, JSON output
 src/common/thermal.mm    macOS thermal state (Foundation)
+src/common/pm_capi.cpp   the same counters as build/libpm.dylib, for Python scripts
 src/bench/core_bench.cpp compute, throttle, memory bandwidth, memory latency
 src/bench/ssd_bench.cpp  SSD read/write throughput and latency, commit cost
+src/engine/storage.h     column files: loading, dates, exact decimals
+src/engine/exec.h        vectors, selection vectors, primitives, morsels, group table
+src/engine/q1.cpp        hand-written plan for TPC-H Q1
+src/engine/main.cpp      bin/engine: load, warm up, time, report, write the answer
 scripts/profile.py       runs the suite, writes results/machine-profile.md
 scripts/run_ab.py        interleaved A/B comparisons with confidence intervals
 scripts/throttle_report.py  turns a long throttle run into a timeline report
 scripts/powermetrics.sh  per-cluster clock and power log (needs sudo)
+scripts/make_tpch.py     generates TPC-H with DuckDB, converts it to column files
+scripts/duckdb_query.py  runs a query in DuckDB with the same report as bin/engine
+scripts/check_query.py   compares bin/engine's answers with DuckDB's
 data/                    benchmark files (git-ignored, safe to delete)
 results/                 reports; raw JSON lines in results/raw and results/ab
 ```
@@ -165,14 +173,119 @@ For Phase 2, consider an external Thunderbolt NVMe drive for spill files.
 - The throttling test in `profile.py` loads only the P cores, for 3 minutes. It shows
   the start of the slowdown, not where it settles; use the 20-minute all-core run for that.
 
-## Phase 1 checklist
+## Phase 1: in-memory engine
 
-- [ ] Generate TPC-H data (`duckdb -c "INSTALL tpch; LOAD tpch; CALL dbgen(sf=10)"`, then export to Parquet)
-- [ ] Choose a storage format: read Parquet, or convert to your own columnar files
-- [ ] Vectors of ~1–2K values flowing through scan → filter → project
-- [ ] Hash aggregation (Q1), then hash join (Q3), then multi-join (Q9, Q18)
-- [ ] Morsel-driven work distribution, compared under `interactive` vs mixed QoS
-- [ ] Benchmark each query against DuckDB with `run_ab.py`
+### Setup
+
+DuckDB generates the data and is the baseline. It goes in a project-local Python
+environment:
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install duckdb numpy
+```
+
+```bash
+.venv/bin/python scripts/make_tpch.py --sf 1
+```
+
+```bash
+.venv/bin/python scripts/make_tpch.py --sf 10
+```
+
+SF1 takes about 5 seconds. SF10 takes about a minute and needs 8.4 GB of disk: 5.8 GB of
+column files plus DuckDB's own 2.6 GB database.
+
+### Running queries
+
+```bash
+bin/engine q1 --data data/tpch/sf10
+```
+
+```bash
+.venv/bin/python scripts/check_query.py all --data data/tpch/sf1
+```
+
+```bash
+python3 scripts/run_ab.py --name q1-sf10 --metric query_s --lower-is-better --rounds 8 --cooldown 5 --config "engine=bin/engine q1 --data data/tpch/sf10 --runs 5" --config "duckdb=.venv/bin/python scripts/duckdb_query.py 1 --data data/tpch/sf10 --runs 5"
+```
+
+`check_query.py` requires decimals to match DuckDB digit for digit. Both engines
+report the median of 5 timed runs after one warm-up, with the data already in memory
+and 10 threads. Each also reports joules per query.
+
+### Results so far
+
+SF10 (60 million lineitem rows), 8 interleaved rounds:
+
+| Query | Engine | DuckDB 2.0.1 | DuckDB / engine | Engine J/query | DuckDB J/query |
+|---|---|---|---|---|---|
+| Q1 | 84 ms | 102 ms | 1.22× (95% CI 1.20–1.23) | 1.6 | 2.3 |
+
+Q1 has no joins, so it is the easy one: being ahead here shows the scan and
+aggregation basics are sound, not that the engine beats DuckDB in general. The
+engine also has advantages DuckDB doesn't: its columns are uncompressed (DuckDB
+decompresses as it scans), and its plans are written by hand (DuckDB parses and
+optimizes the SQL inside the timed run).
+
+- **Cost per row:** the engine spends about 47 cycles and 99 instructions per
+  lineitem row (IPC 2.1). DuckDB spends about 55 cycles and 198 instructions (IPC 3.6).
+- **Q1 is compute-bound:** at 84 ms the engine reads about 27 GB/s, a fifth of the
+  memory bandwidth measured in Phase 0.
+- **Morsels balance on their own:** the 4 P-core threads took 51% of the morsels,
+  so each P-core thread did about 1.56× the work of an E-core thread, with no tuning.
+
+### Design decisions
+
+- **Own column files, not Parquet.** Reading Parquet needs a Thrift parser, page
+  decoders and compression codecs before the first query runs. Raw arrays load with
+  one read per column, and Phase 2 needs its own spill format anyway. The cost is
+  disk: 5.8 GB at SF10 against DuckDB's 2.6 GB.
+- **Decimals as integers.** Prices and rates are stored ×100 in int64. Sums of
+  products use `__int128`, as DuckDB does, so answers match exactly and can't overflow
+  at larger scale factors.
+- **Vectorized primitives with selection vectors.** Each step is one tight loop over
+  2,048 rows. A filter writes the positions that pass instead of copying rows. This is
+  the MonetDB/X100 and DuckDB design.
+- **Morsel-driven parallelism** (Leis et al., SIGMOD 2014). Workers pull 65,536-row
+  morsels from one shared counter. Nothing is assigned up front, which matters on a
+  chip whose cores differ by type and drift with heat.
+- **One hash table per worker, merged at the end.** No locks or atomics in the hot
+  loop. Fine for Q1's 4 groups. Q3 and Q18 have millions of groups, where the merge
+  becomes the bottleneck and the tables need partitioning.
+- **Group keys packed into one uint64.** Each planned query can group on one packed
+  key and carry along the columns that depend on it. A general multi-column hash table
+  can wait.
+- **Per-worker arrays in whole cache lines.** Small accumulator arrays are allocated
+  as whole 128-byte lines, so two workers never write to the same line.
+
+### Checklist
+
+- [x] Generate TPC-H data (SF1, SF10) with DuckDB
+- [x] Storage format: own column files
+- [x] Vectors of 2,048 values through scan → filter → project
+- [x] Hash aggregation (Q1), checked against DuckDB
+- [x] Morsel-driven work distribution
+- [x] Q1 benchmarked against DuckDB
+- [ ] Hash join (Q3)
+- [ ] Multi-join (Q9, Q18). Q18 also has a large group-by, so it needs partitioned aggregation
+- [ ] A fifth query (Q5 or Q6)
+- [ ] Morsel scheduling under `interactive` vs mixed QoS
+
+### Experiments to run on Q1
+
+Each is a small change; compare with `run_ab.py`, and predict the result first.
+
+- **Vector size.** 2,048 (`kVectorSize` in `exec.h`) is a guess. Smaller vectors fit
+  L1 better; larger ones spread the per-vector overhead.
+- **Fused vs vectorized.** Rewrite the loop body as one per-row loop, which is what a
+  compiling engine like HyPer or Umbra generates, and compare cycles and instructions.
+  This is the main trade-off in Kersten et al., VLDB 2018.
+- **Group lookup.** Q1's 4 groups come from a 2-byte key, so a directly indexed array
+  can replace the hash table. How much of the 47 cycles per row is the lookup?
+- **Narrower columns.** Quantity, discount and tax fit in one byte each, which would
+  cut the bytes Q1 scans by more than half. Q1 is compute-bound, so will it help?
+- **Morsel size.** 65,536 rows is about 1 ms of work. Try 8K to 1M rows and watch the
+  P-core share and the slowest worker.
 
 ## License
 

@@ -357,6 +357,8 @@ class Json {
     return *this;
   }
 
+  std::string str() const { return out_ + "}"; }
+
   void print() const {
     fputs(out_.c_str(), stdout);
     fputs("}\n", stdout);
